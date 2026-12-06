@@ -156,12 +156,20 @@ object TonometerOcr {
             Bitmap.createScaledBitmap(crop, (crop.width * scale).toInt(), (crop.height * scale).toInt(), true)
         } else crop
 
+        // Свой распознаватель семисегментных цифр — по позициям подписей SYS/DIA/PUL.
+        val withDigits = merge(first, readBySegments(labels, prepared, cropLeft, cropTop, scale, crop.height))
+        if (withDigits.complete) {
+            prepared.recycle()
+            onDone(withDigits)
+            return
+        }
+
         client.process(InputImage.fromBitmap(prepared, 0))
             .addOnSuccessListener { text2 ->
                 val plain = merge(
-                    first,
+                    withDigits,
                     parseItems(labels + itemsOf(text2).map { it.move(cropLeft, cropTop, scale) },
-                        first.raw + "\n" + rawOf(text2)),
+                        withDigits.raw + "\n" + rawOf(text2)),
                 )
                 if (plain.complete) {
                     onDone(plain)
@@ -170,7 +178,61 @@ object TonometerOcr {
                     enhancedPass(prepared, cropLeft, cropTop, scale, labels, plain, onDone)
                 }
             }
-            .addOnFailureListener { onDone(first) }
+            .addOnFailureListener { onDone(withDigits) }
+    }
+
+    /** Позиции подписей дают строки, по ним сегментный распознаватель читает цифры. */
+    private fun readBySegments(
+        labels: List<Item>,
+        prepared: Bitmap,
+        cropLeft: Int,
+        cropTop: Int,
+        scale: Float,
+        cropHeight: Int,
+    ): Reading {
+        val byField = labels
+            .mapNotNull { l -> fieldOf(l.text).takeIf { it >= 0 }?.let { it to l } }
+            .groupBy({ it.first }, { it.second })
+            .mapValues { (_, list) -> list.minByOrNull { it.text.length } ?: list.first() }
+        if (byField.isEmpty()) return Reading()
+
+        val centers = byField.values.map { it.cy }.sorted()
+        val pitchOriginal = if (centers.size >= 2) {
+            val gaps = (1 until centers.size).map { centers[it] - centers[it - 1] }.sorted()
+            gaps[gaps.size / 2]
+        } else {
+            (cropHeight * 0.30f).toInt()
+        }
+        val pitch = (pitchOriginal * scale).toInt().coerceAtLeast(24)
+
+        val hints = byField.map { (field, label) ->
+            SegmentReader.Hint(
+                field = field,
+                centerY = ((label.cy - cropTop) * scale).toInt(),
+                pitch = pitch,
+                maxX = ((label.box.left - cropLeft) * scale).toInt(),
+            )
+        }
+        val values = try {
+            SegmentReader.read(prepared, hints)
+        } catch (t: Throwable) {
+            intArrayOf(-1, -1, -1)
+        }
+        return Reading(
+            systolic = values[0].takeIf { it > 0 },
+            diastolic = values[1].takeIf { it > 0 },
+            pulse = values[2].takeIf { it > 0 },
+        )
+    }
+
+    private fun fieldOf(text: String): Int {
+        val t = text.uppercase()
+        return when {
+            SYS_LABELS.any { t.contains(it) } -> 0
+            DIA_LABELS.any { t.contains(it) } -> 1
+            PUL_LABELS.any { t.contains(it) } -> 2
+            else -> -1
+        }
     }
 
     private fun enhancedPass(
@@ -238,7 +300,7 @@ object TonometerOcr {
         systolic = extra.systolic ?: base.systolic,
         diastolic = extra.diastolic ?: base.diastolic,
         pulse = extra.pulse ?: base.pulse,
-        raw = extra.raw,
+        raw = extra.raw.ifBlank { base.raw },
     )
 
     /**
