@@ -150,19 +150,37 @@ object SegmentReader {
             val heights = cells.map { it[3] - it[1] }.sorted()
             val median = heights[heights.size / 2]
             val kept = cells.filter { it[3] - it[1] >= median * 0.6f }.sortedBy { it[0] }
-            if (kept.size !in 2..3) {
+
+            // Цифры могут слипнуться в одну группу (блики, отражения). Если группа
+            // заметно шире одной цифры — делим её на 2–3 части по ожидаемой ширине.
+            val boxes: List<IntArray> = when {
+                kept.size in 2..3 -> kept
+                kept.size == 1 -> {
+                    val b = kept[0]
+                    val bw = b[2] - b[0]
+                    val bh = (b[3] - b[1]).coerceAtLeast(1)
+                    if (bw / bh.toFloat() > 1.4f) {
+                        val k = Math.round(bw / (0.6f * bh)).coerceIn(2, 3)
+                        splitBox(b, k, prof)
+                    } else {
+                        emptyList()
+                    }
+                }
+                else -> emptyList()
+            }
+            if (boxes.isEmpty()) {
                 out.add(Row(hint.field, -1, "", 9.0, groups.size))
                 continue
             }
 
             val digits = StringBuilder()
             var penalty = 0.0
-            for (c in kept) {
+            for (c in boxes) {
                 val r = classify(bin, w, c[0], c[1], c[2], c[3])
                 digits.append(r.first)
                 penalty += r.second
             }
-            val avg = penalty / kept.size
+            val avg = penalty / boxes.size
             val value = digits.toString().toIntOrNull()
             val ok = value != null && avg <= 1.6 && when (hint.field) {
                 0 -> value in 60..300
@@ -170,6 +188,38 @@ object SegmentReader {
                 else -> value in 25..250
             }
             out.add(Row(hint.field, if (ok) value!! else -1, digits.toString(), avg, groups.size))
+        }
+        return out
+    }
+
+    private fun splitBox(box: IntArray, k: Int, prof: IntArray): List<IntArray> {
+        val out = ArrayList<IntArray>(k)
+        val step = (box[2] - box[0]).toFloat() / k
+        val bounds = IntArray(k + 1)
+        bounds[0] = box[0]
+        bounds[k] = box[2]
+        for (i in 1 until k) {
+            val target = (box[0] + step * i).toInt()
+            val span = (step * 0.25f).toInt().coerceAtLeast(2)
+            var best = target
+            var bestVal = Int.MAX_VALUE
+            val from = (target - span).coerceIn(box[0] + 1, box[2] - 1)
+            val to = (target + span).coerceIn(from, box[2] - 1)
+            for (x in from..to) {
+                if (prof[x] < bestVal) {
+                    bestVal = prof[x]
+                    best = x
+                }
+            }
+            bounds[i] = best
+        }
+        // если границы не по порядку — делим ровно
+        for (i in 1 until k) if (bounds[i] <= bounds[i - 1]) {
+            for (j in 1 until k) bounds[j] = (box[0] + step * j).toInt()
+            break
+        }
+        for (i in 0 until k) {
+            out.add(intArrayOf(bounds[i], box[1], bounds[i + 1], box[3]))
         }
         return out
     }
