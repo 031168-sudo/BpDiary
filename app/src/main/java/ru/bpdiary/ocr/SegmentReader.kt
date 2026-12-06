@@ -34,12 +34,15 @@ object SegmentReader {
     /** Строка экрана: поле (0 верхнее, 1 нижнее, 2 пульс), центр по y, шаг строк и граница подписей. */
     data class Hint(val field: Int, val centerY: Int, val pitch: Int, val maxX: Int)
 
-    fun read(src: Bitmap, hints: List<Hint>): IntArray {
-        val result = intArrayOf(-1, -1, -1)
-        if (hints.isEmpty()) return result
+    /** Что получилось по одной строке — для подсказки и отладки. */
+    data class Row(val field: Int, val value: Int, val digits: String, val penalty: Double, val groups: Int)
+
+    fun read(src: Bitmap, hints: List<Hint>): List<Row> {
+        val out = ArrayList<Row>()
+        if (hints.isEmpty()) return out
         val w = src.width
         val h = src.height
-        if (w < 40 || h < 40) return result
+        if (w < 40 || h < 40) return out
 
         val px = IntArray(w * h)
         src.getPixels(px, 0, w, 0, 0, w, h)
@@ -139,12 +142,18 @@ object SegmentReader {
                 val bh = box[3] - box[1]
                 if (bh >= pitch * 0.35f && bw >= pitch * 0.12f) cells.add(box)
             }
-            if (cells.isEmpty()) continue
+            if (cells.isEmpty()) {
+                out.add(Row(hint.field, -1, "", 9.0, groups.size))
+                continue
+            }
 
             val heights = cells.map { it[3] - it[1] }.sorted()
             val median = heights[heights.size / 2]
             val kept = cells.filter { it[3] - it[1] >= median * 0.6f }.sortedBy { it[0] }
-            if (kept.size !in 2..3) continue
+            if (kept.size !in 2..3) {
+                out.add(Row(hint.field, -1, "", 9.0, groups.size))
+                continue
+            }
 
             val digits = StringBuilder()
             var penalty = 0.0
@@ -153,16 +162,16 @@ object SegmentReader {
                 digits.append(r.first)
                 penalty += r.second
             }
-            val value = digits.toString().toIntOrNull() ?: continue
-            if (penalty / kept.size > 1.6) continue
-            val ok = when (hint.field) {
+            val avg = penalty / kept.size
+            val value = digits.toString().toIntOrNull()
+            val ok = value != null && avg <= 1.6 && when (hint.field) {
                 0 -> value in 60..300
                 1 -> value in 30..200
                 else -> value in 25..250
             }
-            if (ok) result[hint.field] = value
+            out.add(Row(hint.field, if (ok) value!! else -1, digits.toString(), avg, groups.size))
         }
-        return result
+        return out
     }
 
     /** Ближайшая цифра и «штраф» (0 — идеальное совпадение). */

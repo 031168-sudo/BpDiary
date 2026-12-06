@@ -129,12 +129,22 @@ object TonometerOcr {
         val bottom = labels.maxOf { it.box.bottom }
         val left = labels.minOf { it.box.left }
         val right = labels.maxOf { it.box.right }
-        val band = (bottom - top).coerceAtLeast(1)
-        val pad = (band * 0.45f).toInt()
 
-        // Слева от подписей — весь экран: 1.9 высоты строк даёт место всем трём цифрам.
-        val cropLeft = (left - band * 1.9f).toInt().coerceAtLeast(0)
-        val cropRight = (right + band * 0.1f).toInt().coerceAtMost(bitmap.width - 1)
+        // Шаг строк по подписям: если SYS не распозналась, вырезка всё равно
+        // должна захватить строку выше DIA, иначе верхнее давление теряется.
+        val centers = labels.map { it.cy }.distinct().sorted()
+        val rowPitch = when {
+            centers.size >= 2 -> {
+                val gaps = (1 until centers.size).map { centers[it] - centers[it - 1] }.sorted()
+                gaps[gaps.size / 2]
+            }
+            else -> (labels.maxOf { it.h } * 4).coerceAtLeast(60)
+        }
+        val pad = (rowPitch * 0.75f).toInt().coerceAtLeast(20)
+
+        // Слева от подписей — весь экран: 1.9 шага строки даёт место всем трём цифрам.
+        val cropLeft = (left - rowPitch * 1.9f).toInt().coerceAtLeast(0)
+        val cropRight = (right + rowPitch * 0.1f).toInt().coerceAtMost(bitmap.width - 1)
         val cropTop = (top - pad).coerceAtLeast(0)
         val cropBottom = (bottom + pad).coerceAtMost(bitmap.height - 1)
         if (cropRight - cropLeft < 80 || cropBottom - cropTop < 80) {
@@ -157,7 +167,10 @@ object TonometerOcr {
         } else crop
 
         // Свой распознаватель семисегментных цифр — по позициям подписей SYS/DIA/PUL.
-        val withDigits = merge(first, readBySegments(labels, prepared, cropLeft, cropTop, scale, crop.height))
+        val seg = readBySegments(labels, prepared, cropLeft, cropTop, scale, crop.height)
+        val segMerged = merge(first, seg.first)
+        val withDigits = if (seg.second.isBlank()) segMerged
+        else segMerged.copy(raw = segMerged.raw + "\n" + seg.second)
         if (withDigits.complete) {
             prepared.recycle()
             onDone(withDigits)
@@ -189,40 +202,85 @@ object TonometerOcr {
         cropTop: Int,
         scale: Float,
         cropHeight: Int,
-    ): Reading {
+    ): Pair<Reading, String> {
         val byField = labels
             .mapNotNull { l -> fieldOf(l.text).takeIf { it >= 0 }?.let { it to l } }
             .groupBy({ it.first }, { it.second })
             .mapValues { (_, list) -> list.minByOrNull { it.text.length } ?: list.first() }
-        if (byField.isEmpty()) return Reading()
+        if (byField.isEmpty()) return Reading() to ""
 
-        val centers = byField.values.map { it.cy }.sorted()
-        val pitchOriginal = if (centers.size >= 2) {
-            val gaps = (1 until centers.size).map { centers[it] - centers[it - 1] }.sorted()
+        val centersOriginal = byField.values.map { it.cy }.sorted()
+        val pitchOriginal = if (centersOriginal.size >= 2) {
+            val gaps = (1 until centersOriginal.size).map { centersOriginal[it] - centersOriginal[it - 1] }.sorted()
             gaps[gaps.size / 2]
         } else {
-            (cropHeight * 0.30f).toInt()
+            0
         }
-        val pitch = (pitchOriginal * scale).toInt().coerceAtLeast(24)
+        val pitch = (if (pitchOriginal > 0) (pitchOriginal * scale).toInt()
+        else (cropHeight * scale * 0.30f).toInt()).coerceAtLeast(24)
 
-        val hints = byField.map { (field, label) ->
-            SegmentReader.Hint(
-                field = field,
-                centerY = ((label.cy - cropTop) * scale).toInt(),
-                pitch = pitch,
-                maxX = ((label.box.left - cropLeft) * scale).toInt(),
+        // Подсказки для всех трёх строк: если подпись не распозналась, строку
+        // достраиваем по шагу — иначе верхнее давление теряется.
+        val hints = ArrayList<SegmentReader.Hint>()
+        for (field in 0..2) {
+            val known = byField[field]
+            if (known != null) {
+                hints.add(
+                    SegmentReader.Hint(
+                        field = field,
+                        centerY = ((known.cy - cropTop) * scale).toInt(),
+                        pitch = pitch,
+                        maxX = ((known.box.left - cropLeft) * scale).toInt(),
+                    )
+                )
+                continue
+            }
+            val ref = byField.minByOrNull { kotlin.math.abs(it.key - field) } ?: continue
+            val cyOriginal = if (pitchOriginal > 0) ref.value.cy + (field - ref.key) * pitchOriginal else ref.value.cy
+            hints.add(
+                SegmentReader.Hint(
+                    field = field,
+                    centerY = ((cyOriginal - cropTop) * scale).toInt(),
+                    pitch = pitch,
+                    maxX = ((ref.value.box.left - cropLeft) * scale).toInt(),
+                )
             )
         }
-        val values = try {
+
+        val rows = try {
             SegmentReader.read(prepared, hints)
         } catch (t: Throwable) {
-            intArrayOf(-1, -1, -1)
+            emptyList<SegmentReader.Row>()
         }
-        return Reading(
+        if (rows.isEmpty()) return Reading() to "сегм: нет данных"
+
+        val values = IntArray(3) { -1 }
+        val report = StringBuilder()
+        for (row in rows) {
+            if (row.value > 0) values[row.field] = row.value
+            if (report.isNotEmpty()) report.append(" | ")
+            report.append(fieldName(row.field)).append(": ")
+            report.append(if (row.value > 0) row.value.toString() else "—")
+            report.append(" (")
+                .append(row.digits.ifBlank { "?" })
+                .append(", ")
+                .append(String.format(java.util.Locale.US, "%.1f", row.penalty))
+                .append(", ")
+                .append(row.groups)
+                .append("гр)")
+        }
+        val reading = Reading(
             systolic = values[0].takeIf { it > 0 },
             diastolic = values[1].takeIf { it > 0 },
             pulse = values[2].takeIf { it > 0 },
         )
+        return reading to ("сегм ${prepared.width}x${prepared.height} шаг $pitch: $report")
+    }
+
+    private fun fieldName(field: Int) = when (field) {
+        0 -> "верх"
+        1 -> "низ"
+        else -> "пульс"
     }
 
     private fun fieldOf(text: String): Int {
