@@ -1,8 +1,14 @@
 package ru.bpdiary.ocr
 
 import android.content.Context
+import android.graphics.Bitmap
+import android.graphics.BitmapFactory
+import android.graphics.ImageDecoder
+import android.graphics.Matrix
 import android.graphics.Rect
+import android.media.ExifInterface
 import android.net.Uri
+import android.os.Build
 import com.google.mlkit.vision.common.InputImage
 import com.google.mlkit.vision.text.Text
 import com.google.mlkit.vision.text.TextRecognition
@@ -24,12 +30,17 @@ data class Reading(
 /**
  * Распознавание цифр с фото экрана тонометра. ML Kit работает на телефоне, без интернета.
  *
- * Разбор идёт по координатам, а не по порядку текста: подписи SYS/DIA/PUL стоят сбоку
- * от цифр, а крупные семисегментные цифры OCR часто режет на куски («13» + «9»).
- * Поэтому сначала куски цифр склеиваются в строки по вертикали, затем каждая подпись
- * привязывается к числу на своей высоте. Если подписей нет — берём числа сверху вниз.
+ * Два прохода:
+ *  1. весь снимок — находим подписи SYS/DIA/PUL и числа, разбираем по координатам;
+ *  2. если чего-то не хватило — вырезаем область экрана рядом с подписями, увеличиваем,
+ *     тянем контраст (тёмный LCD и тонкие семисегментные штрихи) и распознаём ещё раз.
+ *
+ * Подписи привязываются к числам по высоте, куски цифр склеиваются в строки.
  */
 object TonometerOcr {
+    private const val MAX_SIDE = 2600
+    private const val CROP_WIDTH = 1400f
+
     private val client: TextRecognizer by lazy {
         TextRecognition.getClient(TextRecognizerOptions.DEFAULT_OPTIONS)
     }
@@ -58,6 +69,7 @@ object TonometerOcr {
     private class Item(val text: String, val box: Rect) {
         val cy: Int get() = (box.top + box.bottom) / 2
         val h: Int get() = (box.bottom - box.top).coerceAtLeast(1)
+        val isLabel: Boolean get() = text.length < 24 && text.any { it.isLetter() }
     }
 
     private class Num(val digits: String, val box: Rect) {
@@ -72,30 +84,122 @@ object TonometerOcr {
         onDone: (Reading) -> Unit,
         onError: (String) -> Unit,
     ) {
+        val bitmap = try {
+            loadUprightBitmap(ctx, uri)
+        } catch (e: Exception) {
+            null
+        }
         val image = try {
-            InputImage.fromFilePath(ctx, uri)
+            if (bitmap != null) InputImage.fromBitmap(bitmap, 0) else InputImage.fromFilePath(ctx, uri)
         } catch (e: Exception) {
             onError(e.message ?: "не удалось открыть фото")
             return
         }
+
         client.process(image)
-            .addOnSuccessListener { text -> onDone(parse(text)) }
+            .addOnSuccessListener { text ->
+                val first = parse(text)
+                if (first.complete || bitmap == null) {
+                    onDone(first)
+                } else {
+                    secondPass(bitmap, text, first, onDone)
+                }
+            }
             .addOnFailureListener { e -> onError(e.message ?: "текст не распознан") }
     }
 
-    fun parse(text: Text): Reading {
-        val raw = text.textBlocks.flatMap { it.lines }
-            .sortedWith(compareBy({ it.boundingBox?.top ?: 0 }, { it.boundingBox?.left ?: 0 }))
-            .joinToString("\n") { it.text }
+    /** Второй проход по вырезанному и усиленному экрану — когда снимок тёмный или мелкий. */
+    private fun secondPass(bitmap: Bitmap, text: Text, first: Reading, onDone: (Reading) -> Unit) {
+        val items = itemsOf(text)
+        val labels = items.filter { it.isLabel }
+        if (labels.isEmpty()) {
+            onDone(first)
+            return
+        }
 
-        val items = text.textBlocks.flatMap { it.lines }.flatMap { it.elements }
-            .mapNotNull { el -> el.boundingBox?.let { b -> Item(el.text, Rect(b)) } }
-            .ifEmpty {
-                text.textBlocks.flatMap { it.lines }
-                    .mapNotNull { line -> line.boundingBox?.let { b -> Item(line.text, Rect(b)) } }
+        val top = labels.minOf { it.box.top }
+        val bottom = labels.maxOf { it.box.bottom }
+        val left = labels.minOf { it.box.left }
+        val right = labels.maxOf { it.box.right }
+        val band = (bottom - top).coerceAtLeast(1)
+        val pad = (band * 0.6f).toInt()
+
+        val cropLeft = (left - band * 1.6f).toInt().coerceAtLeast(0)
+        val cropRight = (right + band * 0.25f).toInt().coerceAtMost(bitmap.width - 1)
+        val cropTop = (top - pad).coerceAtLeast(0)
+        val cropBottom = (bottom + pad).coerceAtMost(bitmap.height - 1)
+        if (cropRight - cropLeft < 60 || cropBottom - cropTop < 60) {
+            onDone(first)
+            return
+        }
+
+        val crop = try {
+            Bitmap.createBitmap(bitmap, cropLeft, cropTop, cropRight - cropLeft, cropBottom - cropTop)
+        } catch (e: Exception) {
+            onDone(first)
+            return
+        }
+        val scale = (CROP_WIDTH / crop.width).coerceIn(1.2f, 3f)
+        val up = Bitmap.createScaledBitmap(
+            crop,
+            (crop.width * scale).toInt(),
+            (crop.height * scale).toInt(),
+            true,
+        )
+        if (up !== crop) crop.recycle()
+        val ready = enhance(up)
+        if (ready !== up) up.recycle()
+
+        client.process(InputImage.fromBitmap(ready, 0))
+            .addOnSuccessListener { text2 ->
+                val shifted = itemsOf(text2).map { it.move(cropLeft, cropTop, scale) }
+                val second = parseItems(labels + shifted, first.raw + "\n" + rawOf(text2))
+                onDone(
+                    Reading(
+                        systolic = second.systolic ?: first.systolic,
+                        diastolic = second.diastolic ?: first.diastolic,
+                        pulse = second.pulse ?: first.pulse,
+                        raw = if (second.raw.isBlank()) first.raw else second.raw,
+                    )
+                )
+                ready.recycle()
             }
+            .addOnFailureListener {
+                ready.recycle()
+                onDone(first)
+            }
+    }
 
-        val labels = items.filter { it.text.uppercase().let { t -> t.length < 24 && t.any { c -> c.isLetter() } } }
+    /** Серый + растяжка контраста: тёмные штрихи LCD становятся чёрными, фон — светлым. */
+    private fun enhance(src: Bitmap): Bitmap {
+        val w = src.width
+        val h = src.height
+        if (w < 2 || h < 2) return src
+        val px = IntArray(w * h)
+        src.getPixels(px, 0, w, 0, 0, w, h)
+
+        var min = 255
+        var max = 0
+        for (i in px.indices) {
+            val c = px[i]
+            val g = ((((c shr 16) and 0xFF) * 77 + ((c shr 8) and 0xFF) * 151 + (c and 0xFF) * 28) shr 8)
+            px[i] = g
+            if (g < min) min = g
+            if (g > max) max = g
+        }
+        val range = (max - min).coerceAtLeast(1)
+        val out = IntArray(px.size)
+        for (i in px.indices) {
+            val v = (((px[i] - min) * 255) / range).coerceIn(0, 255)
+            out[i] = (0xFF shl 24) or (v shl 16) or (v shl 8) or v
+        }
+        return Bitmap.createBitmap(out, w, h, Bitmap.Config.ARGB_8888)
+    }
+
+    fun parse(text: Text): Reading = parseItems(itemsOf(text), rawOf(text))
+
+    private fun parseItems(items: List<Item>, raw: String): Reading {
+        val labels = items.filter { it.isLabel }
         val nums = mergeRows(items.flatMap { numbersIn(it) }).filter { it.digits.length in 2..3 }
 
         // Подписи и числа сопоставляем глобально: каждой подписи — ближайшее по высоте число,
@@ -138,6 +242,29 @@ object TonometerOcr {
             raw = raw,
         )
     }
+
+    private fun itemsOf(text: Text): List<Item> =
+        text.textBlocks.flatMap { it.lines }.flatMap { it.elements }
+            .mapNotNull { el -> el.boundingBox?.let { b -> Item(el.text, Rect(b)) } }
+            .ifEmpty {
+                text.textBlocks.flatMap { it.lines }
+                    .mapNotNull { line -> line.boundingBox?.let { b -> Item(line.text, Rect(b)) } }
+            }
+
+    private fun rawOf(text: Text): String =
+        text.textBlocks.flatMap { it.lines }
+            .sortedWith(compareBy({ it.boundingBox?.top ?: 0 }, { it.boundingBox?.left ?: 0 }))
+            .joinToString("\n") { it.text }
+
+    private fun Item.move(dx: Int, dy: Int, scale: Float): Item = Item(
+        text,
+        Rect(
+            (dx + box.left / scale).toInt(),
+            (dy + box.top / scale).toInt(),
+            (dx + box.right / scale).toInt(),
+            (dy + box.bottom / scale).toInt(),
+        ),
+    )
 
     /**
      * Сопоставление «подпись → число» по вертикали. Возвращает индекс числа для
@@ -229,5 +356,45 @@ object TonometerOcr {
             out.addAll(merged)
         }
         return out
+    }
+
+    /** Растровое изображение в нормальной ориентации; для очень больших фото уменьшаем. */
+    private fun loadUprightBitmap(ctx: Context, uri: Uri): Bitmap? {
+        if (Build.VERSION.SDK_INT >= 28) {
+            return ImageDecoder.decodeBitmap(ImageDecoder.createSource(ctx.contentResolver, uri)) { decoder, info, _ ->
+                var sample = 1
+                while (maxOf(info.size.width, info.size.height) / sample > MAX_SIDE) sample *= 2
+                decoder.setTargetSampleSize(sample)
+                decoder.allocator = ImageDecoder.ALLOCATOR_SOFTWARE
+            }
+        }
+
+        val bounds = BitmapFactory.Options().apply { inJustDecodeBounds = true }
+        ctx.contentResolver.openInputStream(uri)?.use { BitmapFactory.decodeStream(it, null, bounds) }
+        var sample = 1
+        while (maxOf(bounds.outWidth, bounds.outHeight) / sample > MAX_SIDE) sample *= 2
+        val opts = BitmapFactory.Options().apply { inSampleSize = sample }
+        val bmp = ctx.contentResolver.openInputStream(uri)?.use { BitmapFactory.decodeStream(it, null, opts) }
+            ?: return null
+
+        val orientation = try {
+            ctx.contentResolver.openInputStream(uri)?.use { stream ->
+                ExifInterface(stream).getAttributeInt(
+                    ExifInterface.TAG_ORIENTATION,
+                    ExifInterface.ORIENTATION_NORMAL,
+                )
+            } ?: ExifInterface.ORIENTATION_NORMAL
+        } catch (e: Exception) {
+            ExifInterface.ORIENTATION_NORMAL
+        }
+        val degrees = when (orientation) {
+            ExifInterface.ORIENTATION_ROTATE_90 -> 90f
+            ExifInterface.ORIENTATION_ROTATE_180 -> 180f
+            ExifInterface.ORIENTATION_ROTATE_270 -> 270f
+            else -> 0f
+        }
+        if (degrees == 0f) return bmp
+        val matrix = Matrix().apply { postRotate(degrees) }
+        return Bitmap.createBitmap(bmp, 0, 0, bmp.width, bmp.height, matrix, true)
     }
 }
