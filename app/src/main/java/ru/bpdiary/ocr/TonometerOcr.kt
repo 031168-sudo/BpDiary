@@ -275,10 +275,13 @@ object TonometerOcr {
         }
         val range = (hi - lo).coerceAtLeast(8)
 
+        // Чёрно-белая картинка: для OCR это как скан документа, сегменты цифр становятся
+        // плотными чёрными штрихами — так они читаются заметно лучше серых.
         val out = IntArray(norm.size)
         for (i in norm.indices) {
             val v = (((norm[i] - lo) * 255) / range).coerceIn(0, 255)
-            out[i] = (0xFF shl 24) or (v shl 16) or (v shl 8) or v
+            val b = if (v < 115) 0 else 255
+            out[i] = (0xFF shl 24) or (b shl 16) or (b shl 8) or b
         }
         return Bitmap.createBitmap(out, w, h, Bitmap.Config.ARGB_8888)
     }
