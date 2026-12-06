@@ -1,5 +1,6 @@
 package ru.bpdiary.ui
 
+import android.net.Uri
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
@@ -55,12 +56,18 @@ import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import androidx.activity.compose.rememberLauncherForActivityResult
+import androidx.activity.result.contract.ActivityResultContracts
+import androidx.compose.material.icons.filled.PhotoCamera
+import androidx.core.content.FileProvider
 import ru.bpdiary.analysis.Analyzer
 import ru.bpdiary.analysis.BpNorms
 import ru.bpdiary.analysis.StabilityState
 import ru.bpdiary.data.DoseLog
 import ru.bpdiary.data.Measurement
 import ru.bpdiary.data.Medication
+import ru.bpdiary.ocr.TonometerOcr
+import java.io.File
 import java.time.LocalDate
 import java.time.LocalDateTime
 import java.time.ZoneId
@@ -304,6 +311,50 @@ fun MeasurementDialog(
     var irregular by remember { mutableStateOf(initial?.irregular ?: false) }
     var note by remember { mutableStateOf(initial?.note ?: "") }
     var confirmDelete by remember { mutableStateOf(false) }
+    var hint by remember { mutableStateOf<String?>(null) }
+    var shotUri by remember { mutableStateOf<Uri?>(null) }
+    var shotFile by remember { mutableStateOf<File?>(null) }
+
+    // Снимок экрана тонометра → распознавание цифр → подстановка в поля
+    val camera = rememberLauncherForActivityResult(ActivityResultContracts.TakePicture()) { ok ->
+        val uri = shotUri
+        if (ok && uri != null) {
+            hint = "Распознаю цифры…"
+            val file = shotFile
+            TonometerOcr.recognize(
+                ctx, uri,
+                onDone = { r ->
+                    r.systolic?.let { sys = it.toString() }
+                    r.diastolic?.let { dia = it.toString() }
+                    r.pulse?.let { pulse = it.toString() }
+                    hint = when {
+                        r.complete -> "Распознано: ${r.systolic}/${r.diastolic}, пульс ${r.pulse}. Проверьте цифры."
+                        r.isEmpty -> "Цифры не нашлись. Попробуйте снять ближе и ровнее, без бликов."
+                        else -> "Прочиталось частично — проверьте и дополните вручную."
+                    }
+                    file?.delete()
+                },
+                onError = { message ->
+                    hint = "Не удалось распознать: $message"
+                    file?.delete()
+                },
+            )
+        }
+    }
+
+    fun shootFromCamera() {
+        val dir = File(ctx.cacheDir, "photos").apply { mkdirs() }
+        val file = File(dir, "tonometer_${System.currentTimeMillis()}.jpg")
+        shotFile = file
+        hint = null
+        try {
+            val uri = FileProvider.getUriForFile(ctx, "${ctx.packageName}.files", file)
+            shotUri = uri
+            camera.launch(uri)
+        } catch (e: Exception) {
+            hint = "Не удалось открыть камеру: ${e.message}"
+        }
+    }
 
     val s = sys.toIntOrNull(); val d = dia.toIntOrNull(); val p = pulse.toIntOrNull()
     val error = when {
@@ -329,6 +380,17 @@ fun MeasurementDialog(
             ))
         },
     ) {
+        if (initial == null) {
+            OutlinedButton(onClick = { shootFromCamera() }, modifier = Modifier.fillMaxWidth()) {
+                Icon(Icons.Filled.PhotoCamera, null, Modifier.size(18.dp))
+                Spacer(Modifier.width(8.dp))
+                Text("Сфотографировать тонометр")
+            }
+            hint?.let {
+                Text(it, style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant)
+            }
+        }
         Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
             NumField("Верхнее", sys, Modifier.weight(1f)) { sys = it }
             NumField("Нижнее", dia, Modifier.weight(1f)) { dia = it }
