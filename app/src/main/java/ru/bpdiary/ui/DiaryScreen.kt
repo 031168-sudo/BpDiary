@@ -57,8 +57,10 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.activity.compose.rememberLauncherForActivityResult
+import androidx.activity.result.PickVisualMediaRequest
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.material.icons.filled.PhotoCamera
+import androidx.compose.material.icons.filled.PhotoLibrary
 import androidx.core.content.FileProvider
 import ru.bpdiary.analysis.Analyzer
 import ru.bpdiary.analysis.BpNorms
@@ -315,31 +317,35 @@ fun MeasurementDialog(
     var shotUri by remember { mutableStateOf<Uri?>(null) }
     var shotFile by remember { mutableStateOf<File?>(null) }
 
-    // Снимок экрана тонометра → распознавание цифр → подстановка в поля
+    // Снимок (камера или галерея) → распознавание цифр → подстановка в поля
+    fun runOcr(uri: Uri, temp: File?) {
+        hint = "Распознаю цифры…"
+        TonometerOcr.recognize(
+            ctx, uri,
+            onDone = { r ->
+                r.systolic?.let { sys = it.toString() }
+                r.diastolic?.let { dia = it.toString() }
+                r.pulse?.let { pulse = it.toString() }
+                hint = when {
+                    r.complete -> "Распознано: ${r.systolic}/${r.diastolic}, пульс ${r.pulse}. Проверьте цифры."
+                    r.isEmpty -> "Цифры не нашлись. Попробуйте снять ближе и ровнее, без бликов."
+                    else -> "Прочиталось частично — проверьте и дополните вручную."
+                }
+                temp?.delete()
+            },
+            onError = { message ->
+                hint = "Не удалось распознать: $message"
+                temp?.delete()
+            },
+        )
+    }
+
     val camera = rememberLauncherForActivityResult(ActivityResultContracts.TakePicture()) { ok ->
         val uri = shotUri
-        if (ok && uri != null) {
-            hint = "Распознаю цифры…"
-            val file = shotFile
-            TonometerOcr.recognize(
-                ctx, uri,
-                onDone = { r ->
-                    r.systolic?.let { sys = it.toString() }
-                    r.diastolic?.let { dia = it.toString() }
-                    r.pulse?.let { pulse = it.toString() }
-                    hint = when {
-                        r.complete -> "Распознано: ${r.systolic}/${r.diastolic}, пульс ${r.pulse}. Проверьте цифры."
-                        r.isEmpty -> "Цифры не нашлись. Попробуйте снять ближе и ровнее, без бликов."
-                        else -> "Прочиталось частично — проверьте и дополните вручную."
-                    }
-                    file?.delete()
-                },
-                onError = { message ->
-                    hint = "Не удалось распознать: $message"
-                    file?.delete()
-                },
-            )
-        }
+        if (ok && uri != null) runOcr(uri, shotFile)
+    }
+    val gallery = rememberLauncherForActivityResult(ActivityResultContracts.PickVisualMedia()) { uri ->
+        if (uri != null) runOcr(uri, null)
     }
 
     fun shootFromCamera() {
@@ -381,10 +387,23 @@ fun MeasurementDialog(
         },
     ) {
         if (initial == null) {
-            OutlinedButton(onClick = { shootFromCamera() }, modifier = Modifier.fillMaxWidth()) {
-                Icon(Icons.Filled.PhotoCamera, null, Modifier.size(18.dp))
-                Spacer(Modifier.width(8.dp))
-                Text("Сфотографировать тонометр")
+            Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                OutlinedButton(onClick = { shootFromCamera() }, modifier = Modifier.weight(1f)) {
+                    Icon(Icons.Filled.PhotoCamera, null, Modifier.size(18.dp))
+                    Spacer(Modifier.width(6.dp))
+                    Text("Сфотографировать", maxLines = 1, overflow = TextOverflow.Ellipsis)
+                }
+                OutlinedButton(
+                    onClick = {
+                        hint = null
+                        gallery.launch(PickVisualMediaRequest(ActivityResultContracts.PickVisualMedia.ImageOnly))
+                    },
+                    modifier = Modifier.weight(1f),
+                ) {
+                    Icon(Icons.Filled.PhotoLibrary, null, Modifier.size(18.dp))
+                    Spacer(Modifier.width(6.dp))
+                    Text("Из галереи", maxLines = 1, overflow = TextOverflow.Ellipsis)
+                }
             }
             hint?.let {
                 Text(it, style = MaterialTheme.typography.bodySmall,
