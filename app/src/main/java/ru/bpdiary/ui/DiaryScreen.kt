@@ -327,7 +327,7 @@ fun MeasurementDialog(
                 r.diastolic?.let { dia = it.toString() }
                 r.pulse?.let { pulse = it.toString() }
                 val seen = if (r.raw.isBlank()) "" else
-                    "\nРаспознанный текст: " + r.raw.replace("\n", " · ").take(200)
+                    "\nРаспознанный текст: " + r.raw.replace("\n", " · ").takeLast(220)
                 hint = when {
                     r.complete -> "Распознано: ${r.systolic}/${r.diastolic}, пульс ${r.pulse}. Проверьте цифры."
                     r.isEmpty -> "Цифры не нашлись. Попробуйте снять ближе и ровнее, без бликов.$seen"

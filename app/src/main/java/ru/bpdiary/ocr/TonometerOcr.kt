@@ -38,8 +38,8 @@ data class Reading(
  * Подписи привязываются к числам по высоте, куски цифр склеиваются в строки.
  */
 object TonometerOcr {
-    private const val MAX_SIDE = 2600
-    private const val CROP_WIDTH = 1400f
+    private const val MAX_SIDE = 4096
+    private const val CROP_WIDTH = 1500f
 
     private val client: TextRecognizer by lazy {
         TextRecognition.getClient(TextRecognizerOptions.DEFAULT_OPTIONS)
@@ -86,7 +86,8 @@ object TonometerOcr {
     ) {
         val bitmap = try {
             loadUprightBitmap(ctx, uri)
-        } catch (e: Exception) {
+        } catch (t: Throwable) {
+            // в том числе OutOfMemoryError на огромных снимках — тогда старый путь ниже
             null
         }
         val image = try {
@@ -108,10 +109,17 @@ object TonometerOcr {
             .addOnFailureListener { e -> onError(e.message ?: "текст не распознан") }
     }
 
-    /** Второй проход по вырезанному и усиленному экрану — когда снимок тёмный или мелкий. */
+    /**
+     * Второй проход по вырезанному экрану: когда снимок тёмный, мелкий или цифры
+     * не попали в текст всего кадра. Сначала — как есть, затем (если не хватило) —
+     * с усиленным контрастом.
+     */
     private fun secondPass(bitmap: Bitmap, text: Text, first: Reading, onDone: (Reading) -> Unit) {
         val items = itemsOf(text)
-        val labels = items.filter { it.isLabel }
+        val wanted = SYS_LABELS + DIA_LABELS + PUL_LABELS
+        // Только подписи величин: «B.Well», кнопка «M», «mmHg» в расчёт не идут,
+        // иначе вырезка захватывает весь корпус прибора.
+        val labels = items.filter { it.isLabel && wanted.any { w -> it.text.uppercase().contains(w) } }
         if (labels.isEmpty()) {
             onDone(first)
             return
@@ -122,13 +130,13 @@ object TonometerOcr {
         val left = labels.minOf { it.box.left }
         val right = labels.maxOf { it.box.right }
         val band = (bottom - top).coerceAtLeast(1)
-        val pad = (band * 0.6f).toInt()
+        val pad = (band * 0.3f).toInt()
 
-        val cropLeft = (left - band * 1.6f).toInt().coerceAtLeast(0)
-        val cropRight = (right + band * 0.25f).toInt().coerceAtMost(bitmap.width - 1)
+        val cropLeft = (left - band * 1.35f).toInt().coerceAtLeast(0)
+        val cropRight = (right + band * 0.15f).toInt().coerceAtMost(bitmap.width - 1)
         val cropTop = (top - pad).coerceAtLeast(0)
         val cropBottom = (bottom + pad).coerceAtMost(bitmap.height - 1)
-        if (cropRight - cropLeft < 60 || cropBottom - cropTop < 60) {
+        if (cropRight - cropLeft < 80 || cropBottom - cropTop < 80) {
             onDone(first)
             return
         }
@@ -139,36 +147,69 @@ object TonometerOcr {
             onDone(first)
             return
         }
-        val scale = (CROP_WIDTH / crop.width).coerceIn(1.2f, 3f)
-        val up = Bitmap.createScaledBitmap(
-            crop,
-            (crop.width * scale).toInt(),
-            (crop.height * scale).toInt(),
-            true,
-        )
-        if (up !== crop) crop.recycle()
-        val ready = enhance(up)
-        if (ready !== up) up.recycle()
+        // Полный кадр больше не нужен — освобождаем память до обработки вырезки.
+        bitmap.recycle()
 
+        val scale = (CROP_WIDTH / crop.width).coerceIn(1f, 3f)
+        val prepared = if (scale > 1.001f) {
+            Bitmap.createScaledBitmap(crop, (crop.width * scale).toInt(), (crop.height * scale).toInt(), true)
+        } else crop
+
+        client.process(InputImage.fromBitmap(prepared, 0))
+            .addOnSuccessListener { text2 ->
+                val plain = merge(
+                    first,
+                    parseItems(labels + itemsOf(text2).map { it.move(cropLeft, cropTop, scale) },
+                        first.raw + "\n" + rawOf(text2)),
+                )
+                if (plain.complete) {
+                    onDone(plain)
+                    prepared.recycle()
+                } else {
+                    enhancedPass(prepared, cropLeft, cropTop, scale, labels, plain, onDone)
+                }
+            }
+            .addOnFailureListener { onDone(first) }
+    }
+
+    private fun enhancedPass(
+        src: Bitmap,
+        dx: Int,
+        dy: Int,
+        scale: Float,
+        labels: List<Item>,
+        base: Reading,
+        onDone: (Reading) -> Unit,
+    ) {
+        val ready = try {
+            enhance(src)
+        } catch (e: Exception) {
+            onDone(base)
+            return
+        }
+        if (ready !== src) src.recycle()
         client.process(InputImage.fromBitmap(ready, 0))
             .addOnSuccessListener { text2 ->
-                val shifted = itemsOf(text2).map { it.move(cropLeft, cropTop, scale) }
-                val second = parseItems(labels + shifted, first.raw + "\n" + rawOf(text2))
-                onDone(
-                    Reading(
-                        systolic = second.systolic ?: first.systolic,
-                        diastolic = second.diastolic ?: first.diastolic,
-                        pulse = second.pulse ?: first.pulse,
-                        raw = if (second.raw.isBlank()) first.raw else second.raw,
-                    )
+                val r = merge(
+                    base,
+                    parseItems(labels + itemsOf(text2).map { it.move(dx, dy, scale) },
+                        base.raw + "\n" + rawOf(text2)),
                 )
+                onDone(r)
                 ready.recycle()
             }
             .addOnFailureListener {
                 ready.recycle()
-                onDone(first)
+                onDone(base)
             }
     }
+
+    private fun merge(base: Reading, extra: Reading) = Reading(
+        systolic = extra.systolic ?: base.systolic,
+        diastolic = extra.diastolic ?: base.diastolic,
+        pulse = extra.pulse ?: base.pulse,
+        raw = extra.raw,
+    )
 
     /** Серый + растяжка контраста: тёмные штрихи LCD становятся чёрными, фон — светлым. */
     private fun enhance(src: Bitmap): Bitmap {
