@@ -182,25 +182,54 @@ object TonometerOcr {
         base: Reading,
         onDone: (Reading) -> Unit,
     ) {
-        val ready = try {
-            enhance(src)
+        // Сначала серый вариант: он выглядит как обычное фото прибора.
+        val gray = try {
+            enhance(src, binary = false)
         } catch (e: Exception) {
             onDone(base)
             return
         }
-        if (ready !== src) src.recycle()
-        client.process(InputImage.fromBitmap(ready, 0))
+        client.process(InputImage.fromBitmap(gray, 0))
             .addOnSuccessListener { text2 ->
                 val r = merge(
                     base,
                     parseItems(labels + itemsOf(text2).map { it.move(dx, dy, scale) },
                         base.raw + "\n" + rawOf(text2)),
                 )
-                onDone(r)
-                ready.recycle()
+                gray.recycle()
+                if (r.complete) {
+                    src.recycle()
+                    onDone(r)
+                    return@addOnSuccessListener
+                }
+                // Последняя попытка — чёрно-белая вырезка, как скан.
+                val bin = try {
+                    enhance(src, binary = true)
+                } catch (e: Exception) {
+                    src.recycle()
+                    onDone(r)
+                    return@addOnSuccessListener
+                }
+                client.process(InputImage.fromBitmap(bin, 0))
+                    .addOnSuccessListener { text3 ->
+                        val r2 = merge(
+                            r,
+                            parseItems(labels + itemsOf(text3).map { it.move(dx, dy, scale) },
+                                r.raw + "\n" + rawOf(text3)),
+                        )
+                        bin.recycle()
+                        src.recycle()
+                        onDone(r2)
+                    }
+                    .addOnFailureListener {
+                        bin.recycle()
+                        src.recycle()
+                        onDone(r)
+                    }
             }
             .addOnFailureListener {
-                ready.recycle()
+                gray.recycle()
+                src.recycle()
                 onDone(base)
             }
     }
@@ -217,7 +246,7 @@ object TonometerOcr {
      * Убирает неравномерность LCD, блики и тёмные края, после чего растягивает диапазон.
      * На тёмном семисегментном экране это даёт чёткие тёмные цифры на ровном фоне.
      */
-    private fun enhance(src: Bitmap): Bitmap {
+    private fun enhance(src: Bitmap, binary: Boolean): Bitmap {
         val w = src.width
         val h = src.height
         if (w < 4 || h < 4) return src
@@ -280,8 +309,12 @@ object TonometerOcr {
         val out = IntArray(norm.size)
         for (i in norm.indices) {
             val v = (((norm[i] - lo) * 255) / range).coerceIn(0, 255)
-            val b = if (v < 115) 0 else 255
-            out[i] = (0xFF shl 24) or (b shl 16) or (b shl 8) or b
+            if (binary) {
+                val b = if (v < 115) 0 else 255
+                out[i] = (0xFF shl 24) or (b shl 16) or (b shl 8) or b
+            } else {
+                out[i] = (0xFF shl 24) or (v shl 16) or (v shl 8) or v
+            }
         }
         return Bitmap.createBitmap(out, w, h, Bitmap.Config.ARGB_8888)
     }
