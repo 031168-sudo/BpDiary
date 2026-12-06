@@ -130,10 +130,11 @@ object TonometerOcr {
         val left = labels.minOf { it.box.left }
         val right = labels.maxOf { it.box.right }
         val band = (bottom - top).coerceAtLeast(1)
-        val pad = (band * 0.3f).toInt()
+        val pad = (band * 0.45f).toInt()
 
-        val cropLeft = (left - band * 1.35f).toInt().coerceAtLeast(0)
-        val cropRight = (right + band * 0.15f).toInt().coerceAtMost(bitmap.width - 1)
+        // Слева от подписей — весь экран: 1.9 высоты строк даёт место всем трём цифрам.
+        val cropLeft = (left - band * 1.9f).toInt().coerceAtLeast(0)
+        val cropRight = (right + band * 0.1f).toInt().coerceAtMost(bitmap.width - 1)
         val cropTop = (top - pad).coerceAtLeast(0)
         val cropBottom = (bottom + pad).coerceAtMost(bitmap.height - 1)
         if (cropRight - cropLeft < 80 || cropBottom - cropTop < 80) {
@@ -211,27 +212,72 @@ object TonometerOcr {
         raw = extra.raw,
     )
 
-    /** Серый + растяжка контраста: тёмные штрихи LCD становятся чёрными, фон — светлым. */
+    /**
+     * Выравнивание подсветки («flat field»): каждый пиксель делится на локальное среднее.
+     * Убирает неравномерность LCD, блики и тёмные края, после чего растягивает диапазон.
+     * На тёмном семисегментном экране это даёт чёткие тёмные цифры на ровном фоне.
+     */
     private fun enhance(src: Bitmap): Bitmap {
         val w = src.width
         val h = src.height
-        if (w < 2 || h < 2) return src
+        if (w < 4 || h < 4) return src
         val px = IntArray(w * h)
         src.getPixels(px, 0, w, 0, 0, w, h)
 
-        var min = 255
-        var max = 0
+        val gray = IntArray(px.size)
         for (i in px.indices) {
             val c = px[i]
-            val g = ((((c shr 16) and 0xFF) * 77 + ((c shr 8) and 0xFF) * 151 + (c and 0xFF) * 28) shr 8)
-            px[i] = g
-            if (g < min) min = g
-            if (g > max) max = g
+            gray[i] = (((c shr 16) and 0xFF) * 77 + ((c shr 8) and 0xFF) * 151 + (c and 0xFF) * 28) shr 8
         }
-        val range = (max - min).coerceAtLeast(1)
-        val out = IntArray(px.size)
-        for (i in px.indices) {
-            val v = (((px[i] - min) * 255) / range).coerceIn(0, 255)
+
+        // интегральное изображение для локального среднего
+        val stride = w + 1
+        val integral = LongArray(stride * (h + 1))
+        for (y in 0 until h) {
+            var rowSum = 0L
+            for (x in 0 until w) {
+                rowSum += gray[y * w + x]
+                integral[(y + 1) * stride + (x + 1)] = integral[y * stride + (x + 1)] + rowSum
+            }
+        }
+        fun boxSum(x0: Int, y0: Int, x1: Int, y1: Int): Long =
+            integral[y1 * stride + x1] - integral[y0 * stride + x1] -
+                integral[y1 * stride + x0] + integral[y0 * stride + x0]
+
+        val radius = (minOf(w, h) / 22).coerceIn(10, 40)
+        val norm = IntArray(gray.size)
+        for (y in 0 until h) {
+            val y0 = maxOf(0, y - radius)
+            val y1 = minOf(h, y + radius + 1)
+            for (x in 0 until w) {
+                val x0 = maxOf(0, x - radius)
+                val x1 = minOf(w, x + radius + 1)
+                val mean = boxSum(x0, y0, x1, y1).toFloat() / ((x1 - x0) * (y1 - y0))
+                val v = (gray[y * w + x] / maxOf(mean, 1f) * 128f).toInt()
+                norm[y * w + x] = v.coerceIn(0, 255)
+            }
+        }
+
+        // растяжка по 2–98 перцентилям, чтобы не терять детали на выбросах
+        val hist = IntArray(256)
+        for (v in norm) hist[v]++
+        var acc = 0
+        var lo = 0
+        for (v in 0..255) {
+            acc += hist[v]
+            if (acc >= norm.size * 0.02f) { lo = v; break }
+        }
+        acc = 0
+        var hi = 255
+        for (v in 255 downTo 0) {
+            acc += hist[v]
+            if (acc >= norm.size * 0.02f) { hi = v; break }
+        }
+        val range = (hi - lo).coerceAtLeast(8)
+
+        val out = IntArray(norm.size)
+        for (i in norm.indices) {
+            val v = (((norm[i] - lo) * 255) / range).coerceIn(0, 255)
             out[i] = (0xFF shl 24) or (v shl 16) or (v shl 8) or v
         }
         return Bitmap.createBitmap(out, w, h, Bitmap.Config.ARGB_8888)
