@@ -1,6 +1,10 @@
 package ru.bpdiary.ui
 
+import android.graphics.Bitmap
+import android.graphics.BitmapFactory
+import android.content.Context
 import android.net.Uri
+import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
@@ -12,6 +16,7 @@ import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
@@ -48,6 +53,9 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.asImageBitmap
+import androidx.compose.ui.draw.clip
+import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.ImeAction
@@ -56,6 +64,8 @@ import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import androidx.compose.ui.window.Dialog
+import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.PickVisualMediaRequest
 import androidx.activity.result.contract.ActivityResultContracts
@@ -316,6 +326,8 @@ fun MeasurementDialog(
     var hint by remember { mutableStateOf<String?>(null) }
     var shotUri by remember { mutableStateOf<Uri?>(null) }
     var shotFile by remember { mutableStateOf<File?>(null) }
+    var preview by remember { mutableStateOf<Bitmap?>(null) }
+    var showFull by remember { mutableStateOf(false) }
 
     // Снимок (камера или галерея) → распознавание цифр → подстановка в поля
     fun runOcr(uri: Uri, temp: File?) {
@@ -344,10 +356,16 @@ fun MeasurementDialog(
 
     val camera = rememberLauncherForActivityResult(ActivityResultContracts.TakePicture()) { ok ->
         val uri = shotUri
-        if (ok && uri != null) runOcr(uri, shotFile)
+        if (ok && uri != null) {
+            preview = loadPreview(ctx, uri)
+            runOcr(uri, shotFile)
+        }
     }
     val gallery = rememberLauncherForActivityResult(ActivityResultContracts.PickVisualMedia()) { uri ->
-        if (uri != null) runOcr(uri, null)
+        if (uri != null) {
+            preview = loadPreview(ctx, uri)
+            runOcr(uri, null)
+        }
     }
 
     fun shootFromCamera() {
@@ -411,6 +429,24 @@ fun MeasurementDialog(
                 Text(it, style = MaterialTheme.typography.bodySmall,
                     color = MaterialTheme.colorScheme.onSurfaceVariant)
             }
+            preview?.let { bmp ->
+                Spacer(Modifier.size(4.dp))
+                Image(
+                    bitmap = bmp.asImageBitmap(),
+                    contentDescription = "Фото тонометра",
+                    contentScale = ContentScale.Fit,
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .heightIn(max = 280.dp)
+                        .clip(RoundedCornerShape(12.dp))
+                        .clickable { showFull = true },
+                )
+                Text(
+                    "Нажмите на фото, чтобы увеличить",
+                    style = MaterialTheme.typography.labelSmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                )
+            }
         }
         Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
             NumField("Верхнее", sys, Modifier.weight(1f)) { sys = it }
@@ -458,6 +494,30 @@ fun MeasurementDialog(
         confirmButton = { TextButton(onClick = { confirmDelete = false; onDelete?.invoke() }) { Text("Удалить") } },
         dismissButton = { TextButton(onClick = { confirmDelete = false }) { Text("Отмена") } },
     )
+
+    // Полноэкранный просмотр снимка: цифры видно крупно, можно ввести руками.
+    if (showFull) preview?.let { bmp ->
+        Dialog(onDismissRequest = { showFull = false }) {
+            Image(
+                bitmap = bmp.asImageBitmap(),
+                contentDescription = "Фото тонометра",
+                contentScale = ContentScale.Fit,
+                modifier = Modifier.fillMaxSize().clickable { showFull = false },
+            )
+        }
+    }
+}
+
+/** Уменьшенная копия снимка для просмотра в окне замера. */
+private fun loadPreview(ctx: Context, uri: Uri, maxSide: Int = 1400): Bitmap? = try {
+    val bounds = BitmapFactory.Options().apply { inJustDecodeBounds = true }
+    ctx.contentResolver.openInputStream(uri)?.use { BitmapFactory.decodeStream(it, null, bounds) }
+    var sample = 1
+    while (bounds.outWidth / sample > maxSide || bounds.outHeight / sample > maxSide) sample *= 2
+    val opts = BitmapFactory.Options().apply { inSampleSize = sample }
+    ctx.contentResolver.openInputStream(uri)?.use { BitmapFactory.decodeStream(it, null, opts) }
+} catch (t: Throwable) {
+    null
 }
 
 @Composable
