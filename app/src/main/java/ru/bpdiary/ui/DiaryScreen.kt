@@ -1,10 +1,5 @@
 package ru.bpdiary.ui
 
-import android.graphics.Bitmap
-import android.graphics.BitmapFactory
-import android.content.Context
-import android.net.Uri
-import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
@@ -16,7 +11,6 @@ import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
-import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
@@ -53,9 +47,6 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.Color
-import androidx.compose.ui.graphics.asImageBitmap
-import androidx.compose.ui.draw.clip
-import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.ImeAction
@@ -64,22 +55,12 @@ import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
-import androidx.compose.ui.window.Dialog
-import androidx.compose.foundation.shape.RoundedCornerShape
-import androidx.activity.compose.rememberLauncherForActivityResult
-import androidx.activity.result.PickVisualMediaRequest
-import androidx.activity.result.contract.ActivityResultContracts
-import androidx.compose.material.icons.filled.PhotoCamera
-import androidx.compose.material.icons.filled.PhotoLibrary
-import androidx.core.content.FileProvider
 import ru.bpdiary.analysis.Analyzer
 import ru.bpdiary.analysis.BpNorms
 import ru.bpdiary.analysis.StabilityState
 import ru.bpdiary.data.DoseLog
 import ru.bpdiary.data.Measurement
 import ru.bpdiary.data.Medication
-import ru.bpdiary.ocr.TonometerOcr
-import java.io.File
 import java.time.LocalDate
 import java.time.LocalDateTime
 import java.time.ZoneId
@@ -323,64 +304,6 @@ fun MeasurementDialog(
     var irregular by remember { mutableStateOf(initial?.irregular ?: false) }
     var note by remember { mutableStateOf(initial?.note ?: "") }
     var confirmDelete by remember { mutableStateOf(false) }
-    var hint by remember { mutableStateOf<String?>(null) }
-    var shotUri by remember { mutableStateOf<Uri?>(null) }
-    var shotFile by remember { mutableStateOf<File?>(null) }
-    var preview by remember { mutableStateOf<Bitmap?>(null) }
-    var showFull by remember { mutableStateOf(false) }
-
-    // Снимок (камера или галерея) → распознавание цифр → подстановка в поля
-    fun runOcr(uri: Uri, temp: File?) {
-        hint = "Распознаю цифры…"
-        TonometerOcr.recognize(
-            ctx, uri,
-            onDone = { r ->
-                r.systolic?.let { sys = it.toString() }
-                r.diastolic?.let { dia = it.toString() }
-                r.pulse?.let { pulse = it.toString() }
-                val seen = if (r.raw.isBlank()) "" else
-                    "\nРаспознанный текст: " + r.raw.replace("\n", " · ").takeLast(220)
-                hint = when {
-                    r.complete -> "Распознано: ${r.systolic}/${r.diastolic}, пульс ${r.pulse}. Проверьте цифры."
-                    r.isEmpty -> "Цифры не нашлись. Попробуйте снять ближе и ровнее, без бликов.$seen"
-                    else -> "Прочиталось частично — проверьте и дополните вручную.$seen"
-                }
-                temp?.delete()
-            },
-            onError = { message ->
-                hint = "Не удалось распознать: $message"
-                temp?.delete()
-            },
-        )
-    }
-
-    val camera = rememberLauncherForActivityResult(ActivityResultContracts.TakePicture()) { ok ->
-        val uri = shotUri
-        if (ok && uri != null) {
-            preview = loadPreview(ctx, uri)
-            runOcr(uri, shotFile)
-        }
-    }
-    val gallery = rememberLauncherForActivityResult(ActivityResultContracts.PickVisualMedia()) { uri ->
-        if (uri != null) {
-            preview = loadPreview(ctx, uri)
-            runOcr(uri, null)
-        }
-    }
-
-    fun shootFromCamera() {
-        val dir = File(ctx.cacheDir, "photos").apply { mkdirs() }
-        val file = File(dir, "tonometer_${System.currentTimeMillis()}.jpg")
-        shotFile = file
-        hint = null
-        try {
-            val uri = FileProvider.getUriForFile(ctx, "${ctx.packageName}.files", file)
-            shotUri = uri
-            camera.launch(uri)
-        } catch (e: Exception) {
-            hint = "Не удалось открыть камеру: ${e.message}"
-        }
-    }
 
     val s = sys.toIntOrNull(); val d = dia.toIntOrNull(); val p = pulse.toIntOrNull()
     val error = when {
@@ -406,48 +329,6 @@ fun MeasurementDialog(
             ))
         },
     ) {
-        if (initial == null) {
-            Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                OutlinedButton(onClick = { shootFromCamera() }, modifier = Modifier.weight(1f)) {
-                    Icon(Icons.Filled.PhotoCamera, null, Modifier.size(18.dp))
-                    Spacer(Modifier.width(6.dp))
-                    Text("Сфотографировать", maxLines = 1, overflow = TextOverflow.Ellipsis)
-                }
-                OutlinedButton(
-                    onClick = {
-                        hint = null
-                        gallery.launch(PickVisualMediaRequest(ActivityResultContracts.PickVisualMedia.ImageOnly))
-                    },
-                    modifier = Modifier.weight(1f),
-                ) {
-                    Icon(Icons.Filled.PhotoLibrary, null, Modifier.size(18.dp))
-                    Spacer(Modifier.width(6.dp))
-                    Text("Из галереи", maxLines = 1, overflow = TextOverflow.Ellipsis)
-                }
-            }
-            hint?.let {
-                Text(it, style = MaterialTheme.typography.bodySmall,
-                    color = MaterialTheme.colorScheme.onSurfaceVariant)
-            }
-            preview?.let { bmp ->
-                Spacer(Modifier.size(4.dp))
-                Image(
-                    bitmap = bmp.asImageBitmap(),
-                    contentDescription = "Фото тонометра",
-                    contentScale = ContentScale.Fit,
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .heightIn(max = 280.dp)
-                        .clip(RoundedCornerShape(12.dp))
-                        .clickable { showFull = true },
-                )
-                Text(
-                    "Нажмите на фото, чтобы увеличить",
-                    style = MaterialTheme.typography.labelSmall,
-                    color = MaterialTheme.colorScheme.onSurfaceVariant,
-                )
-            }
-        }
         Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
             NumField("Верхнее", sys, Modifier.weight(1f)) { sys = it }
             NumField("Нижнее", dia, Modifier.weight(1f)) { dia = it }
@@ -494,30 +375,6 @@ fun MeasurementDialog(
         confirmButton = { TextButton(onClick = { confirmDelete = false; onDelete?.invoke() }) { Text("Удалить") } },
         dismissButton = { TextButton(onClick = { confirmDelete = false }) { Text("Отмена") } },
     )
-
-    // Полноэкранный просмотр снимка: цифры видно крупно, можно ввести руками.
-    if (showFull) preview?.let { bmp ->
-        Dialog(onDismissRequest = { showFull = false }) {
-            Image(
-                bitmap = bmp.asImageBitmap(),
-                contentDescription = "Фото тонометра",
-                contentScale = ContentScale.Fit,
-                modifier = Modifier.fillMaxSize().clickable { showFull = false },
-            )
-        }
-    }
-}
-
-/** Уменьшенная копия снимка для просмотра в окне замера. */
-private fun loadPreview(ctx: Context, uri: Uri, maxSide: Int = 1400): Bitmap? = try {
-    val bounds = BitmapFactory.Options().apply { inJustDecodeBounds = true }
-    ctx.contentResolver.openInputStream(uri)?.use { BitmapFactory.decodeStream(it, null, bounds) }
-    var sample = 1
-    while (bounds.outWidth / sample > maxSide || bounds.outHeight / sample > maxSide) sample *= 2
-    val opts = BitmapFactory.Options().apply { inSampleSize = sample }
-    ctx.contentResolver.openInputStream(uri)?.use { BitmapFactory.decodeStream(it, null, opts) }
-} catch (t: Throwable) {
-    null
 }
 
 @Composable
